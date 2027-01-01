@@ -13,7 +13,7 @@ use crate::{
     json::Style,
     logging::{LogOutput, Threshold, print_line},
     paths::DefaultFiles,
-    pdu::{Encoding, Message, read_command, write_message},
+    pdu::{Encoding, Message, read_command, read_persistent_command, write_message},
     session::{WATCHMAN_VERSION, response},
     system::bytes_of,
     value::Value,
@@ -320,7 +320,12 @@ fn run_client(args: Args) -> Result<(), CliError> {
 
 fn read_request(args: &Args) -> Result<Option<Message>, String> {
     if args.json_command {
-        let message = read_command(io::stdin().lock());
+        let stdin = io::stdin().lock();
+        let message = if args.persistent {
+            read_persistent_command(stdin)
+        } else {
+            read_command(stdin)
+        };
         return message
             .map(Some)
             .map_err(|error| format!("failed to parse command from stdin: {error}"));

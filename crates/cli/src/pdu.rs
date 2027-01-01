@@ -7,7 +7,7 @@ use crate::{
     utf8::{AcceptedStrings, fit_for_json},
     value::Value,
 };
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use thiserror::Error;
 use watchgoose_types::bser::{MAGIC_V2, MAX_REQUEST_LEN, MessageLen, decode_len};
 
@@ -280,6 +280,16 @@ pub fn read_command<R: Read>(mut reader: R) -> Result<Message, ReadError> {
     Ok(Message { value, duplicate_key, encoding: Encoding::Json(Style::Compact) })
 }
 
+pub fn read_persistent_command(mut reader: impl BufRead) -> Result<Message, ReadError> {
+    if reader.fill_buf()?.first() == Some(&MAGIC_V1[0]) {
+        return read_command(reader);
+    }
+    let progress = ReadProgress::new(usize::MAX);
+    let value = json::read_with(reader, &progress)?;
+    let duplicate_key = progress.into_duplicate_key();
+    Ok(Message { value, duplicate_key, encoding: Encoding::Json(Style::Compact) })
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -298,6 +308,40 @@ mod tests {
             buffer[..len].copy_from_slice(&self.rest[..len]);
             self.rest = &self.rest[len..];
             Ok(len)
+        }
+    }
+
+    #[test]
+    fn a_persistent_json_command_needs_no_newline_or_eof() {
+        let request = b" [\n\"version\", {\"a\": 1, \"a\": 2}]";
+        let reader =
+            request.as_slice().chain(io::repeat(0)).take(request.len() as u64 + 1);
+        let mut reader = io::BufReader::new(reader);
+        let message =
+            read_persistent_command(&mut reader).expect("the request is complete");
+        assert_eq!(reader.fill_buf().expect("the next byte is buffered"), &[0]);
+        assert_eq!(message.duplicate_key.as_deref(), Some("a"));
+        assert_eq!(message.encoding, Encoding::Json(Style::Compact));
+    }
+
+    #[test]
+    fn an_empty_or_incomplete_persistent_json_command_is_rejected() {
+        for request in [&b""[..], b"[\"version\""] {
+            let result = read_persistent_command(request);
+            assert!(matches!(result, Err(ReadError::Json(error)) if error.is_eof()));
+        }
+    }
+
+    #[test]
+    fn a_persistent_bser_command_uses_the_same_decoding() {
+        let value = Value::Array(vec![]);
+        for version in [bser::Version::V1, bser::Version::V2 { capabilities: 0 }] {
+            let encoding = Encoding::Bser(version);
+            let mut request = Vec::new();
+            write_message(&mut request, &value, encoding).expect("BSER written");
+            let message = read_persistent_command(request.as_slice()).expect("BSER read");
+            assert_eq!(message.value, value);
+            assert_eq!(message.encoding, encoding);
         }
     }
 

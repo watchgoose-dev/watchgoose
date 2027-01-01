@@ -6,10 +6,11 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::Shutdown,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
-    process::Output,
+    process::{Output, Stdio},
 };
 use watchgoose_types::{hello::HelloAnswer, version::ProtocolVersion};
 
@@ -361,6 +362,47 @@ fn run_request(dir: &Path, args: &[&str], request: &[u8]) -> Output {
     let input = File::open(&input).expect("the file is there");
     let output = command(dir).args(args).arg("-j").stdin(input).output();
     output.expect("command ran")
+}
+
+#[test]
+fn a_persistent_tool_subscribes_before_stdin_closes() {
+    let daemon = Daemon::start_with_events();
+    let root = temp_root();
+    fs::create_dir(root.join("dir")).expect("directory created");
+    watch(&mut daemon.connect(), &root);
+    let (stdout, output) = UnixStream::pair().expect("stdout sockets created");
+    output.set_read_timeout(Some(RECEIVE_TIMEOUT)).expect("timeout set");
+    let mut output = BufReader::new(output);
+    let mut child = command(daemon.dir.path())
+        .current_dir(&*root)
+        .args(["-j", "-p", "--no-pretty"])
+        .stdin(Stdio::piped())
+        .stdout(OwnedFd::from(stdout))
+        .spawn()
+        .expect("the tool starts");
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let request = br#"["subscribe", ".", "s", {
+        "expression": ["type", "f"], "fields": ["name"], "empty_on_fresh_instance": true
+    }]"#;
+    let mut read = || -> Result<Value, Box<dyn std::error::Error>> {
+        let mut line = String::new();
+        output.read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    };
+    let result = (|| {
+        stdin.write_all(request)?;
+        let ack = read()?;
+        let initial = read()?;
+        fs::write(root.join("dir/new.rb"), "")?;
+        Ok::<_, Box<dyn std::error::Error>>((ack, initial, read()?))
+    })();
+    let _ = child.kill();
+    child.wait().expect("the tool is reaped");
+    let (ack, initial, change) =
+        result.expect("acknowledgment and notifications received");
+    assert_eq!(ack["subscribe"], "s", "{ack}");
+    assert_eq!(initial["files"], json!([]), "{initial}");
+    assert_eq!(change["files"], json!(["dir/new.rb"]), "{change}");
 }
 
 fn run_json_command(dir: &Path, args: &[&str], request: &[u8]) -> (Option<i32>, Value) {

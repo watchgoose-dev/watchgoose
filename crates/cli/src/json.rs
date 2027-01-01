@@ -6,7 +6,7 @@ use crate::{
 };
 use serde::{Serialize, de::DeserializeSeed};
 use serde_json::{Deserializer, Error, Serializer, ser::PrettyFormatter};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
@@ -41,6 +41,10 @@ pub fn parse_with(text: &[u8], progress: &ReadProgress) -> Result<Value, Error> 
     let value = ValueSeed(progress).deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(value)
+}
+
+pub fn read_with(reader: impl Read, progress: &ReadProgress) -> Result<Value, Error> {
+    ValueSeed(progress).deserialize(&mut Deserializer::from_reader(reader))
 }
 
 #[cfg(all(test, target_os = "linux"))]
